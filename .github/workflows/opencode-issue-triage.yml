@@ -1,0 +1,116 @@
+name: opencode-issue-triage
+
+on:
+  issues:
+    types: [opened, edited]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "Número de issue a analizar"
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: issue-triage-${{ github.event.issue.number || inputs.issue_number }}
+  cancel-in-progress: true
+
+jobs:
+  triage:
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.sender.type != 'Bot' &&
+       (github.event.action == 'opened' ||
+        github.event.changes.title != null ||
+        github.event.changes.body != null))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      ISSUE: ${{ github.event.issue.number || inputs.issue_number }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Asegurar catálogo de labels
+        run: |
+          gh label create error             --color d73a4a --description "Algo no funciona" --force
+          gh label create mejora            --color a2eeef --description "Funcionalidad nueva" --force
+          gh label create pregunta          --color d876e3 --description "Duda de uso" --force
+          gh label create documentacion     --color 0075ca --description "README o docs" --force
+          gh label create duplicado         --color cfd3d7 --description "Ya reportado" --force
+          gh label create invalido          --color e4e669 --description "Spam o fuera de alcance" --force
+          gh label create "area:logica"      --color 5319e7 --description "Lógica de juego" --force
+          gh label create "area:ui"          --color 5319e7 --description "Render / CSS / layout" --force
+          gh label create "area:controles"   --color 5319e7 --description "Teclado / controles" --force
+          gh label create "area:rendimiento" --color 5319e7 --description "Loop / rendimiento" --force
+          gh label create "prioridad:alta"   --color b60205 --description "Bloquea jugar" --force
+          gh label create "prioridad:media"  --color fbca04 --description "Molesto, no bloquea" --force
+          gh label create "prioridad:baja"   --color 0e8a16 --description "Mejora menor" --force
+          gh label create "falta-info"       --color fef2c0 --description "Falta reproducción" --force
+          gh label create "buen-primer-issue" --color 7057ff --description "Apto para empezar" --force
+
+      - name: Limpiar labels gestionados por el bot
+        if: github.event.action == 'edited'
+        run: |
+          for l in error mejora pregunta documentacion duplicado invalido \
+                   area:logica area:ui area:controles area:rendimiento \
+                   prioridad:alta prioridad:media prioridad:baja \
+                   falta-info buen-primer-issue; do
+            gh issue edit "$ISSUE" --remove-label "$l" >/dev/null 2>&1 || true
+          done
+
+      - name: Analizar issue con OpenCode
+        uses: anomalyco/opencode/github@latest
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          model: opencode/deepseek-v4.1-flash-free
+          use_github_token: true
+          prompt: |
+            Analizas issues de este repo: Tetris en JS vanilla (index.html, style.css, game.js).
+            Sin build, sin tests. Lee AGENTS.md y README.md antes de opinar.
+
+            Issue: #${{ github.event.issue.number || inputs.issue_number }}
+
+            PASO 1 — Lee el issue completo:
+              gh issue view ${{ github.event.issue.number || inputs.issue_number }} --comments
+
+            PASO 2 — Etiqueta con:
+              gh issue edit ${{ github.event.issue.number || inputs.issue_number }} --add-label "<label>"
+            Catálogo permitido (verifica con `gh label list`):
+              tipo: error | mejora | pregunta | documentacion | duplicado | invalido
+              área: area:logica | area:ui | area:controles | area:rendimiento
+              prioridad: prioridad:alta | prioridad:media | prioridad:baja
+              estado: falta-info | buen-primer-issue
+            Reglas: 1 label de tipo, 1 de área (0 si es solo documentación),
+            1 de prioridad. Si falta info para reproducir, agrega falta-info.
+            Si es spam o no es de este repo, usa invalido y no diagnostiques.
+            No inventes labels ni quites labels que no estén en el catálogo.
+
+            PASO 3 — Tu respuesta final se publica como comentario. Debe ser el
+            diagnóstico y empezar exactamente con esta línea:
+            <!-- opencode-triage -->
+
+            Plantilla:
+            ## Diagnóstico automático
+            **Resumen:** 1-2 frases.
+            **Síntoma:** qué reporta el usuario.
+            **Causa probable:** con evidencia del código (archivo:línea).
+            **Archivos afectados:** lista.
+            **Enfoque de solución:** pasos concretos, sin escribir el código final.
+            **Criterios de aceptación:** checklist verificable.
+            **Riesgos / dudas:**
+            **Falta información:** datos concretos que faltan, o "No".
+
+            Reglas: español, máximo 400 palabras, sin emojis. No modifiques archivos,
+            no hagas commits, no abras PRs, no cierres el issue. No escribas
+            "/oc" ni "/opencode" en el texto. Si ya hay diagnósticos previos del
+            bot, no los repitas: actualiza el análisis con la información nueva.
